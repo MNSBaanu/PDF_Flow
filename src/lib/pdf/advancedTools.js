@@ -4,6 +4,7 @@ import { createWorker } from 'tesseract.js';
 import { createZip } from '@/lib/pdf/zip';
 import { loadPdfJs, pdfjsLib } from '@/lib/pdf/pdfjs';
 import { sanitizePdf } from '@/lib/pdf/sanitizePdf';
+import { getAnnotationTexts, readAppearanceText } from '@/lib/pdf/annotationText';
 
 async function renderPages(bytes, transform) {
   const source = await loadPdfJs(bytes);
@@ -146,6 +147,7 @@ export async function runAdvancedTool(id, files, options = {}) {
     if (!needle) throw new Error('Enter searchable text.');
     let matches = 0;
     try {
+      const appearanceText = await readAppearanceText(bytes);
       for (let number = 1; number <= source.numPages; number++) {
         const page = await source.getPage(number);
         const viewport = page.getViewport({ scale: 1.5 });
@@ -163,11 +165,30 @@ export async function runAdvancedTool(id, files, options = {}) {
           text += normalize(item.str);
           spans.push({ item, start, end: text.length });
         }
+        // Form fields, text boxes, stamps and signatures are drawn on the page
+        // but are not part of its text. Keep them apart from the page text.
+        text += '\u0000';
+        const annotations = await getAnnotationTexts(page, viewport, appearanceText);
+        for (const annotation of annotations) {
+          const start = text.length;
+          text += normalize(annotation.texts[0] || '');
+          spans.push({ item: annotation, start, end: text.length });
+        }
         const covered = new Set();
         let cursor = 0;
         for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + 1)) {
           while (cursor < spans.length && spans[cursor].end <= at) cursor++;
           for (let i = cursor; i < spans.length && spans[i].start < at + needle.length; i++) covered.add(spans[i].item);
+        }
+        for (const annotation of annotations) {
+          if (annotation.texts.some((value) => normalize(value).includes(needle))) covered.add(annotation);
+        }
+        context.fillStyle = '#000';
+        for (const annotation of annotations) {
+          if (!covered.has(annotation) && !annotation.unreadable) continue;
+          const { x, y, w, h } = annotation.box;
+          context.fillRect(x - 2, y - 2, w + 4, h + 4);
+          if (covered.delete(annotation)) matches++;
         }
         for (const item of covered) {
           const [a, b, c, d, x, y] = pdfjsLib.Util.transform(viewport.transform, item.transform);
